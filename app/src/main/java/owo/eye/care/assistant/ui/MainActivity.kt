@@ -31,6 +31,8 @@ import owo.eye.care.assistant.data.RulesStore
 import owo.eye.care.assistant.data.ReminderMode
 import owo.eye.care.assistant.databinding.ActivityMainBinding
 import owo.eye.care.assistant.service.DistanceForegroundService
+import owo.eye.care.assistant.service.DistanceRecovery
+import owo.eye.care.assistant.service.GuardAccessibilityService
 
 class MainActivity : AppCompatActivity() {
     private lateinit var vb: ActivityMainBinding
@@ -142,11 +144,13 @@ class MainActivity : AppCompatActivity() {
             val cm = distanceState.getLastDistanceCm()
             val profile = distanceState.getCurrentProfile()
             val ref = distanceState.getProfile(profile)
-            val isRun = distanceState.isServiceRunning()
+            // 以服務實際存活判斷，不再只看可能殘留的 running 設定值。
+            val isRun = isDistanceActive()
             val paused = distanceState.isDistancePaused()
             val error = distanceState.getCameraError()
             val wPx = distanceState.getLastFaceWidthPx()
             val status = when {
+                DistanceRecovery.inProgress -> "恢復中…"
                 !isRun -> "未啟動"
                 paused -> "待機暫停"
                 error.isNotEmpty() -> "相機異常：$error"
@@ -158,6 +162,10 @@ class MainActivity : AppCompatActivity() {
                 "估算距離：${if (isRun && !paused && error.isEmpty() && cm > 0) "約 $cm 公分" else "—"}\n" +
                 "方向校正：${if (ref > 0) "已完成 ($ref px)" else "尚未完成，請開啟設定護眼基準線"}\n" +
                 "影像基準：${profile.ifEmpty { "—" }}"
+            // 沿用原本 0.5 秒更新：按鈕與狀態跟著實際執行狀態變化，只讀記憶體旗標。
+            updateDistanceButton()
+            updateAccessibilityStatus()
+            updateGuardStatus()
             uiHandler.postDelayed(this, 500L)
         }
     }
@@ -213,6 +221,12 @@ class MainActivity : AppCompatActivity() {
         distanceState = DistanceStateStore(this)
 
         vb.btnOpenAccessibility.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        // 無障礙「已開啟但未連線」時顯示紅字，點擊即開啟無障礙設定頁。
+        vb.tvAccStatus.setOnClickListener {
+            if (isAccessibilityEnabled() && !GuardAccessibilityService.isConnected) {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+        }
         vb.btnOpenOverlay.setOnClickListener { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) }
 
         vb.btnOpenCamera.setOnClickListener {
@@ -275,7 +289,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         vb.btnToggleDistance.setOnClickListener {
-            if (!distanceState.isServiceRunning()) {
+            if (DistanceRecovery.inProgress) return@setOnClickListener
+            if (!isDistanceActive()) {
                 val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
                 if (!hasCam) { showToast("請開相機喲 \uD83D\uDCF7"); return@setOnClickListener }
                 
@@ -306,6 +321,8 @@ class MainActivity : AppCompatActivity() {
         ExecutionLogStore.addListener(executionLogListener)
         ExecutionLogStore.importExitReasons()
         refreshExecutionLog()
+        // 畫面可見時才可合法啟動相機服務；失效則先自動恢復一次，失敗由恢復流程改回未啟動。
+        DistanceRecovery.start(this, "開啟 App")
         refreshUi()
         uiHandler.post(distanceUiRunnable)
     }
@@ -347,8 +364,7 @@ class MainActivity : AppCompatActivity() {
         val accEnabled = isAccessibilityEnabled()
         val overlayAllowed = Settings.canDrawOverlays(this)
         val hasCamera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        vb.tvAccStatus.text = "無障礙服務：${if (accEnabled) "已開啟" else "尚未開啟"}"
-        vb.tvAccStatus.setTextColor(statusColor(accEnabled))
+        updateAccessibilityStatus(accEnabled)
         vb.tvOverlayStatus.text = "顯示在其他應用程式上層：${if (overlayAllowed) "已允許" else "尚未允許"}"
         vb.tvOverlayStatus.setTextColor(statusColor(overlayAllowed))
         vb.tvCameraStatus.text = "相機權限：${if (hasCamera) "已允許" else "尚未允許"}"
@@ -366,16 +382,58 @@ class MainActivity : AppCompatActivity() {
         vb.btnToggleControl.setTextColor(Color.WHITE)
         vb.btnCalibrate30.text = "設定護眼基準線 \uD83E\uDE84"
 
-        // 距離偵測：啟動＝薄荷綠立體按鈕；解除＝珊瑚紅立體按鈕
-        if (distanceState.isServiceRunning()) {
+        updateDistanceButton()
+        vb.btnToggleDistance.setTextColor(Color.WHITE)
+        updateGuardStatus()
+    }
+
+    /** 使用者想開啟且服務實際存活，才算距離偵測執行中。 */
+    private fun isDistanceActive(): Boolean =
+        distanceState.isServiceRunning() && DistanceForegroundService.isAlive
+
+    /** 距離偵測：啟動＝薄荷綠立體按鈕；解除＝珊瑚紅立體按鈕；恢復中維持解除樣式並暫停點擊。 */
+    private var lastDistanceButtonState = -1
+    private fun updateDistanceButton() {
+        val state = when {
+            DistanceRecovery.inProgress -> 2
+            isDistanceActive() -> 1
+            else -> 0
+        }
+        if (state == lastDistanceButtonState) return
+        lastDistanceButtonState = state
+        if (state != 0) {
             vb.btnToggleDistance.text = "解除距離偵測"
             vb.btnToggleDistance.setBackgroundResource(R.drawable.bg_btn_stop)
         } else {
             vb.btnToggleDistance.text = "啟動距離偵測 (OwO) \uD83D\uDEE1\uFE0F"
             vb.btnToggleDistance.setBackgroundResource(R.drawable.bg_btn_go)
         }
-        vb.btnToggleDistance.setTextColor(Color.WHITE)
-        vb.tvProtectionStatus.text = "循環時間：${rules.getCycleLimitSeconds() / 60} 分鐘\n保護控管：${if (rules.isControlEnabled()) "已啟動" else "未啟動"}"
+        vb.btnToggleDistance.isEnabled = state != 2
+        vb.btnToggleDistance.alpha = if (state == 2) 0.6f else 1f
+    }
+
+    /** 無障礙權限列：已開啟但系統尚未連線時以紅字提示。 */
+    private fun updateAccessibilityStatus(accEnabled: Boolean = isAccessibilityEnabled()) {
+        val connected = GuardAccessibilityService.isConnected
+        vb.tvAccStatus.text = "無障礙服務：" + when {
+            !accEnabled -> "尚未開啟"
+            connected -> "已開啟"
+            else -> "已開啟但未連線（點此）"
+        }
+        vb.tvAccStatus.setTextColor(statusColor(accEnabled && connected))
+    }
+
+    /** 保護控管狀態：計時與 PIN 鎖定都依賴無障礙服務實際連線。 */
+    private fun updateGuardStatus() {
+        val controlOn = rules.isControlEnabled()
+        val guard = when {
+            !controlOn -> "未啟動"
+            GuardAccessibilityService.isConnected -> "執行中"
+            else -> "已暫停（無障礙未連線）"
+        }
+        vb.tvProtectionStatus.text = "循環時間：${rules.getCycleLimitSeconds() / 60} 分鐘\n" +
+            "保護控管：${if (controlOn) "已啟動" else "未啟動"}\n" +
+            "計時與 PIN 鎖定：$guard"
     }
 
     /** 權限狀態文字色：通過＝薄荷綠，未通過＝草莓粉。 */

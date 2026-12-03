@@ -19,6 +19,13 @@ import owo.eye.care.assistant.overlay.BlockOverlayController
 import owo.eye.care.assistant.overlay.ReminderOverlayController
 
 class GuardAccessibilityService : AccessibilityService() {
+    companion object {
+        /** 系統已完成綁定（onServiceConnected）；只存在記憶體，供主畫面判斷計時與 PIN 鎖定是否真的運作。 */
+        @Volatile
+        var isConnected = false
+            private set
+    }
+
     private lateinit var rules: RulesStore
     private lateinit var stateStore: DistanceStateStore
     private var blockController: BlockOverlayController? = null
@@ -122,20 +129,51 @@ class GuardAccessibilityService : AccessibilityService() {
         usageMonitor = DeviceUsageMonitor(this) { available ->
             ExecutionLogStore.transition("guard_usage", "控管", if (available) "裝置亮屏且解鎖，控管依原設定運作" else "裝置待機／鎖定，控管提醒暫停")
             if (!available) suspendReminders()
-            else if (rules.isControlEnabled() && stateStore.isBlocked() && ReminderMode.usesPin(rules.getProtectionMode())) {
-                blockController?.show()
+            else {
+                if (rules.isControlEnabled() && stateStore.isBlocked() && ReminderMode.usesPin(rules.getProtectionMode())) {
+                    blockController?.show()
+                }
+                // 開機後通常停在鎖定畫面，解鎖時再檢查一次距離偵測。
+                tryRestoreDistance("裝置解鎖")
             }
         }
         usageMonitor.start()
-        handler.postDelayed(timerRunnable, 1000L)
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        isConnected = true
         ExecutionLogStore.event("無障礙", "系統已完成服務連線")
+        // 連線完成才開始計時；先移除可能殘留的排程，避免重複計時。
+        handler.removeCallbacks(timerRunnable)
+        handler.postDelayed(timerRunnable, 1000L)
+        tryRestoreDistance("無障礙服務連線")
+    }
+
+    /**
+     * 距離偵測失效時，叫出透明 RestoreActivity 由可見畫面合法啟動服務。
+     * 只在「連線」與「解鎖」兩個事件觸發，沒有任何定期檢查。
+     */
+    private fun tryRestoreDistance(source: String) {
+        if (!isConnected || !usageMonitor.isActive()) return
+        if (!DistanceRecovery.needsRestore(this)) return
+        try {
+            startActivity(
+                Intent(this, RestoreActivity::class.java).addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                        Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                )
+            )
+            ExecutionLogStore.event("距離", "偵測到距離偵測未執行（$source），已叫出恢復畫面")
+        } catch (error: Exception) {
+            ExecutionLogStore.error("叫出恢復畫面", error)
+        }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        isConnected = false
+        handler.removeCallbacks(timerRunnable)
         ExecutionLogStore.event("無障礙", "收到解除綁定回呼（原因未確認）")
         return super.onUnbind(intent)
     }
@@ -163,6 +201,7 @@ class GuardAccessibilityService : AccessibilityService() {
     
     override fun onDestroy() {
         ExecutionLogStore.event("無障礙", "收到服務銷毀回呼（不代表所有程序終止都會觸發）") 
+        isConnected = false
         usageMonitor.stop()
         handler.removeCallbacks(timerRunnable)
         blockController?.hide()

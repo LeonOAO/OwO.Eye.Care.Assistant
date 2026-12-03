@@ -32,6 +32,18 @@ import java.util.concurrent.Executors
 
 /** 保留已由主畫面啟動的前景服務；待機只解除相機綁定，不從解鎖廣播新建服務。 */
 class DistanceForegroundService : LifecycleService() {
+    companion object {
+        /** 服務實際存活（已通過 startForeground）；只存在記憶體，重開機或程序結束自動歸零。 */
+        @Volatile
+        var isAlive = false
+            private set
+
+        /** 相機已成功綁定並開始分析；待機暫停或綁定失敗時為 false。 */
+        @Volatile
+        var isCameraReady = false
+            private set
+    }
+
     private lateinit var stateStore: DistanceStateStore
     private lateinit var distanceOverlay: DistanceOverlayController
     private lateinit var usageMonitor: DeviceUsageMonitor
@@ -49,6 +61,8 @@ class DistanceForegroundService : LifecycleService() {
     @Volatile private var active = false
     @Volatile private var destroyed = false
     @Volatile private var generation = 0
+    /** startForeground 被系統拒絕；此時不清除使用者的開啟意圖，交由恢復流程判斷。 */
+    private var startFailed = false
     private val distanceGate = DistanceGate()
     private var preview: Preview? = null
     private var lastProfile = ""
@@ -84,12 +98,23 @@ class DistanceForegroundService : LifecycleService() {
         }
         // stateStore.setServiceRunning(true) removed for calibration check
         stateStore.setCameraError("")
-        startForeground(2002, createNotification())
+        try {
+            startForeground(2002, createNotification())
+        } catch (error: Exception) {
+            // Android 14 以上從背景啟動相機前景服務會被拒絕；停止自身，避免逾時崩潰。
+            ExecutionLogStore.error("距離前景服務啟動", error)
+            startFailed = true
+            stopSelf()
+            return
+        }
+        isAlive = true
+        ExecutionLogStore.event("距離", "距離偵測服務已啟動")
         usageMonitor.start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        if (startFailed) return START_NOT_STICKY
         val isCalib = intent?.getBooleanExtra("is_calibration_only", false) ?: false
         ExecutionLogStore.event("距離", if (isCalib) "收到校正用啟動請求" else "收到距離偵測啟動請求")
         if (!isCalib) {
@@ -101,6 +126,7 @@ class DistanceForegroundService : LifecycleService() {
     /** 使舊回呼失效，解除相機並清除即時讀值；校正值與時間進度保持不變。 */
     private fun pauseCamera() {
         active = false
+        isCameraReady = false
         generation++
         handler.removeCallbacks(retry)
         analysis?.clearAnalyzer()
@@ -205,9 +231,12 @@ class DistanceForegroundService : LifecycleService() {
                 }
                 ExecutionLogStore.event("相機", if (surface != null) "相機已綁定，校正預覽開啟" else "相機已綁定，僅背景分析")
                 stateStore.setCameraError("")
+                isCameraReady = true
+                ExecutionLogStore.event("距離", "相機已就緒")
                 updateNotification()
             } catch (error: Exception) {
                 ExecutionLogStore.error("相機啟動", error)
+                isCameraReady = false
                 analysis?.clearAnalyzer()
                 analysis?.let { cameraProvider?.unbind(it) }
                 analysis = null
@@ -307,15 +336,18 @@ class DistanceForegroundService : LifecycleService() {
     override fun onDestroy() {
         ExecutionLogStore.event("距離", "收到相機服務銷毀回呼")
         destroyed = true
+        isAlive = false
         CalibrationBridge.onPreviewChanged = null
         usageMonitor.stop()
         pauseCamera()
-        stateStore.setServiceRunning(false)
+        // 啟動被拒時保留 running，讓無障礙或主畫面在可見時重新恢復。
+        if (!startFailed) stateStore.setServiceRunning(false)
+        ExecutionLogStore.event("距離", "距離偵測服務已停止")
         stateStore.setDistancePaused(false)
         cameraExecutor.shutdown()
         // 在途影像先完成再關閉偵測器，避免釋放後回呼仍使用它。
         if (!processing) detector.close()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        if (!startFailed) stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
 

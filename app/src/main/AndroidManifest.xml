@@ -33,6 +33,16 @@
         </activity>
 
         <activity android:name=".ui.CalibrationActivity" android:exported="false" />
+
+        <!-- 透明恢復畫面：由無障礙服務叫出以合法啟動距離偵測，獨立工作列、不進最近使用清單 -->
+        <activity
+            android:name=".service.RestoreActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="owo.eye.care.assistant.restore"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <service
             android:name=".service.GuardAccessibilityService"
             android:exported="false"
